@@ -57,6 +57,31 @@ function cleanupStaleSessions(): void {
 
 setInterval(cleanupStaleSessions, 5 * 60 * 1000);
 
+// WHOOP OAuth `state` values issued by get_auth_url. /callback only accepts a
+// state that is present here and unexpired, and consumes it (single use). This
+// stops anyone who knows the public URL from injecting their own WHOOP code.
+// In memory on purpose: a restart just means calling get_auth_url again.
+const WHOOP_STATE_TTL_MS = 10 * 60 * 1000;
+const pendingWhoopStates = new Map<string, number>();
+
+function issueWhoopState(): string {
+	const now = Date.now();
+	for (const [state, expiresAt] of pendingWhoopStates) {
+		if (expiresAt < now) pendingWhoopStates.delete(state);
+	}
+	const state = crypto.randomUUID();
+	pendingWhoopStates.set(state, now + WHOOP_STATE_TTL_MS);
+	return state;
+}
+
+function consumeWhoopState(state: string | undefined): boolean {
+	if (!state) return false;
+	const expiresAt = pendingWhoopStates.get(state);
+	if (expiresAt === undefined) return false;
+	pendingWhoopStates.delete(state);
+	return expiresAt >= Date.now();
+}
+
 function formatDuration(millis: number | null): string {
 	if (!millis) return 'N/A';
 	const hours = Math.floor(millis / 3_600_000);
@@ -429,7 +454,7 @@ function createMcpServer(): Server {
 
 				case 'get_auth_url': {
 					const scopes = ['read:profile', 'read:body_measurement', 'read:cycles', 'read:recovery', 'read:sleep', 'read:workout', 'offline'];
-					const url = client.getAuthorizationUrl(scopes);
+					const url = client.getAuthorizationUrl(scopes, issueWhoopState());
 					return {
 						content: [{
 							type: 'text',
@@ -478,6 +503,11 @@ async function main(): Promise<void> {
 
 		app.get('/callback', async (req: Request, res: Response) => {
 			const code = req.query.code as string | undefined;
+			const state = req.query.state as string | undefined;
+			if (!consumeWhoopState(state)) {
+				res.status(400).send('Invalid or expired state. Run get_auth_url again.');
+				return;
+			}
 			if (!code) {
 				res.status(400).send('Missing authorization code');
 				return;
