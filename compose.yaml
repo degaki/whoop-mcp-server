@@ -1,0 +1,48 @@
+services:
+  whoop-mcp:
+    build: .
+    container_name: whoop-mcp
+    restart: unless-stopped
+    environment:
+      WHOOP_CLIENT_ID: ${WHOOP_CLIENT_ID}
+      WHOOP_CLIENT_SECRET: ${WHOOP_CLIENT_SECRET}
+      WHOOP_REDIRECT_URI: ${WHOOP_REDIRECT_URI}
+      PUBLIC_URL: ${PUBLIC_URL}
+      AUTH_PASSWORD: ${AUTH_PASSWORD:?AUTH_PASSWORD is required}
+      ENCRYPTION_SECRET: ${ENCRYPTION_SECRET:?ENCRYPTION_SECRET is required}
+      DISPLAY_TZ_OFFSET_MIN: ${DISPLAY_TZ_OFFSET_MIN:--180}
+    volumes:
+      - ./data:/data
+    ports:
+      # Localhost only: lets services on the host (Life OS) read it. Public access goes through the tunnel.
+      - "127.0.0.1:3020:3000"
+    networks:
+      - whoop
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: whoop-cloudflared
+    restart: unless-stopped
+    command: tunnel run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN}
+    depends_on:
+      - whoop-mcp
+    networks:
+      - whoop
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+networks: { whoop: {} }
