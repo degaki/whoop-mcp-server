@@ -1,7 +1,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { CallToolRequestSchema, ListToolsRequestSchema, ErrorCode, McpError, isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolRequestSchema, ListToolsRequestSchema, ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import express, { type Request, type Response } from 'express';
 import { WhoopClient } from './whoop-client.js';
 import { WhoopDatabase } from './database.js';
@@ -41,21 +41,6 @@ if (existingTokens) {
 }
 
 const sync = new WhoopSync(client, db);
-
-const SESSION_TTL_MS = 30 * 60 * 1000;
-const transports = new Map<string, { transport: StreamableHTTPServerTransport; lastAccess: number }>();
-
-function cleanupStaleSessions(): void {
-	const now = Date.now();
-	for (const [sessionId, session] of transports) {
-		if (now - session.lastAccess > SESSION_TTL_MS) {
-			session.transport.close().catch(() => {});
-			transports.delete(sessionId);
-		}
-	}
-}
-
-setInterval(cleanupStaleSessions, 5 * 60 * 1000);
 
 // WHOOP OAuth `state` values issued by get_auth_url. /callback only accepts a
 // state that is present here and unexpired, and consumes it (single use). This
@@ -527,58 +512,34 @@ async function main(): Promise<void> {
 			res.json({ status: 'ok', authenticated: Boolean(db.getTokens()) });
 		});
 
-		app.all('/mcp', requireBearer, async (req: Request, res: Response) => {
-			const sessionId = req.headers['mcp-session-id'] as string | undefined;
-
-			if (req.method === 'DELETE' && sessionId && transports.has(sessionId)) {
-				const session = transports.get(sessionId)!;
-				await session.transport.close();
-				transports.delete(sessionId);
-				res.status(200).send('Session closed');
-				return;
-			}
-
-			if (req.method === 'POST') {
-				let transport: StreamableHTTPServerTransport;
-
-				if (sessionId && transports.has(sessionId)) {
-					const session = transports.get(sessionId)!;
-					session.lastAccess = Date.now();
-					transport = session.transport;
-				} else if (!sessionId && isInitializeRequest(req.body)) {
-					transport = new StreamableHTTPServerTransport({
-						sessionIdGenerator: () => crypto.randomUUID(),
-						onsessioninitialized: newSessionId => {
-							transports.set(newSessionId, { transport, lastAccess: Date.now() });
-						},
-					});
-
-					const server = createMcpServer();
-					await server.connect(transport);
-				} else {
-					// Unknown session id (e.g. server restarted and wiped sessions),
-					// or a non-initialize request without a session. Tell the client to
-					// re-initialize; per the MCP spec it will start a fresh session.
-					res.status(404).json({
+		// Stateless Streamable HTTP: a fresh server + transport per request, no
+		// session id. All state (WHOOP tokens, cached data, OAuth tokens) lives in
+		// SQLite, so restarts and redeploys never break the client with
+		// "Session not found". No tool sends server-initiated messages, so the
+		// GET stream and DELETE are not needed.
+		app.post('/mcp', requireBearer, async (req: Request, res: Response) => {
+			const server = createMcpServer();
+			const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+			res.on('close', () => {
+				transport.close().catch(() => {});
+				server.close().catch(() => {});
+			});
+			try {
+				await server.connect(transport);
+				await transport.handleRequest(req, res, req.body);
+			} catch {
+				if (!res.headersSent) {
+					res.status(500).json({
 						jsonrpc: '2.0',
-						error: { code: -32001, message: 'Session not found. Please reinitialize.' },
+						error: { code: -32603, message: 'Internal server error' },
 						id: null,
 					});
-					return;
 				}
-
-				await transport.handleRequest(req, res, req.body);
-				return;
 			}
+		});
 
-			if (req.method === 'GET' && sessionId && transports.has(sessionId)) {
-				const session = transports.get(sessionId)!;
-				session.lastAccess = Date.now();
-				await session.transport.handleRequest(req, res);
-				return;
-			}
-
-			res.status(405).send('Method not allowed');
+		app.all('/mcp', requireBearer, (_req: Request, res: Response) => {
+			res.status(405).set('Allow', 'POST').send('Method not allowed');
 		});
 
 		app.get('/sse', (_req: Request, res: Response) => {
@@ -591,10 +552,6 @@ async function main(): Promise<void> {
 
 		const shutdown = (): void => {
 			process.stdout.write('\nShutting down...\n');
-			for (const [, session] of transports) {
-				session.transport.close().catch(() => {});
-			}
-			transports.clear();
 			db.close();
 			server.close(() => process.exit(0));
 		};
