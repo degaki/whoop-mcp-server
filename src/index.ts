@@ -8,6 +8,7 @@ import { WhoopDatabase } from './database.js';
 import { WhoopSync } from './sync.js';
 import { mountOAuth } from './oauth.js';
 import { createSqliteStore } from './oauth-store.js';
+import { errorHandler, requestLogger } from './request-log.js';
 
 interface ToolArguments {
 	days?: number;
@@ -476,6 +477,7 @@ async function main(): Promise<void> {
 		}
 
 		const app = express();
+		app.use(requestLogger);
 		app.use(express.json());
 
 		const store = createSqliteStore(config.dbPath);
@@ -545,6 +547,8 @@ async function main(): Promise<void> {
 		app.get('/sse', (_req: Request, res: Response) => {
 			res.status(410).send('SSE endpoint deprecated. Use /mcp with Streamable HTTP transport.');
 		});
+
+		app.use(errorHandler);
 
 		const server = app.listen(config.port, '0.0.0.0', () => {
 			process.stdout.write(`Whoop MCP server running on http://0.0.0.0:${config.port}\n`);
