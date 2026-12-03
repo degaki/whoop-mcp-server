@@ -12,3 +12,6 @@ dist/
 .env.*
 !.env.example
 data/
+
+# Local agent instructions (contain homelab details)
+CLAUDE.md
